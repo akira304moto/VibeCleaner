@@ -2,3 +2,4 @@
 build/
 Backups/
 *.app/
+*_source.jpeg
