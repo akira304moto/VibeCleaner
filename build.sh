@@ -5,13 +5,14 @@
 #   build.sh            入口（本脚本）
 #   Sources/            Swift 源码（main.swift）
 #   Resources/          AppIcon.icns / AppIcon.png / Info.plist
-#   Tools/              make-icon.swift（生成图标）、vibe-cleaner.sh（命令行版清理脚本）
+#   Tools/              make-icon.swift（生成图标）、setup-signing.sh（本地自签名证书配置）
 #   build/              编译产物 VibeCleaner.app 和中间文件（可随时删除）
 #   Backups/            历史备份
 #
 # 用法:
 #   ./build.sh            编译（源码和资源都没变时直接跳过）
-#   ./build.sh --run      编译后打开
+#   ./build.sh --install  编译并直接安装到 /Applications/VibeCleaner.app（绕开 iCloud 扩展属性污染）
+#   ./build.sh --run      编译后打开（配合 --install 则打开 /Applications 里的版本）
 #   ./build.sh --force    强制重新编译
 #   ./build.sh --icon     强制重新生成图标
 #   ./build.sh --clean    删除 build/ 目录
@@ -26,16 +27,18 @@ TOOLS_DIR="Tools"
 BUILD_DIR="build"
 STAGE_DIR="${TMPDIR:-/tmp}/vibecleaner-stage.$$"   # 放在 Documents 之外，避免文件同步/系统不断给文件加扩展属性导致 codesign 偶发失败
 APP="$BUILD_DIR/$APP_NAME.app"
+INSTALL_APP="/Applications/$APP_NAME.app"
 BIN="$APP/Contents/MacOS/$APP_NAME"
 
-RUN=0; FORCE=0; ICON=0
+RUN=0; FORCE=0; ICON=0; INSTALL=0
 for arg in "$@"; do
   case "$arg" in
-    --run)   RUN=1 ;;
-    --force) FORCE=1 ;;
-    --icon)  ICON=1 ;;
-    --clean) rm -rf "$BUILD_DIR"; echo "已删除 $BUILD_DIR/"; exit 0 ;;
-    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --run)     RUN=1 ;;
+    --force)   FORCE=1 ;;
+    --icon)    ICON=1 ;;
+    --install) INSTALL=1 ;;
+    --clean)   rm -rf "$BUILD_DIR"; echo "已删除 $BUILD_DIR/"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（用 -h 查看帮助）"; exit 1 ;;
   esac
 done
@@ -63,10 +66,12 @@ if [ "$ICON" = 1 ] || [ ! -f "$ICNS" ] || [ "$TOOLS_DIR/make-icon.swift" -nt "$I
 fi
 
 # ── 2. 是否需要重新编译：产物比所有源码和资源都新就跳过 ──
+BUILT_FRESH=0
 if [ "$FORCE" = 0 ] && [ -x "$BIN" ] \
    && [ -z "$(find "$SRC_DIR" "$RES_DIR" -type f -newer "$BIN" -print -quit)" ]; then
   echo "已是最新，跳过编译（--force 可强制重新编译）"
 else
+  BUILT_FRESH=1
   # 先在暂存目录里完整做好，成功后再替换旧应用——编译失败不会弄丢能用的版本
   rm -rf "$STAGE_DIR"
   mkdir -p "$STAGE_DIR/$APP_NAME.app/Contents/MacOS" "$STAGE_DIR/$APP_NAME.app/Contents/Resources"
@@ -92,10 +97,34 @@ else
     codesign --force --deep --sign - "$STAGE_DIR/$APP_NAME.app" >/dev/null 2>&1 || true
   fi
 
+  if [ "$INSTALL" = 1 ]; then
+    rm -rf "$INSTALL_APP"
+    cp -R "$STAGE_DIR/$APP_NAME.app" "$INSTALL_APP"
+    xattr -cr "$INSTALL_APP" 2>/dev/null || true
+    echo "已直装至: $INSTALL_APP"
+  fi
+
   rm -rf "$APP"
   mv "$STAGE_DIR/$APP_NAME.app" "$APP"
   rm -rf "$STAGE_DIR"
+fi
+
+if [ "$INSTALL" = 1 ] && [ "$BUILT_FRESH" = 0 ]; then
+  rm -rf "$INSTALL_APP"
+  cp -R "$APP" "$INSTALL_APP"
+  xattr -cr "$INSTALL_APP" 2>/dev/null || true
+  echo "已安装至: $INSTALL_APP"
+fi
+
+if [ "$INSTALL" = 1 ]; then
+  if codesign --verify --deep --strict "$INSTALL_APP" >/dev/null 2>&1; then
+    echo "签名校验通过: $INSTALL_APP"
+  else
+    echo "警告: $INSTALL_APP 签名校验未通过" >&2
   fi
+fi
 
 echo "完成: $(pwd)/$APP"
-if [ "$RUN" = 1 ]; then open "$APP"; fi
+if [ "$RUN" = 1 ]; then
+  if [ "$INSTALL" = 1 ]; then open "$INSTALL_APP"; else open "$APP"; fi
+fi

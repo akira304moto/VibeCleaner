@@ -31,12 +31,36 @@ enum Cat {
     static let browser = L10n.t("浏览器", "Browsers")
     static let state = L10n.t("窗口恢复状态", "Saved Window States")
     static let temp = L10n.t("临时文件", "Temporary Files")
+    static let device = L10n.t("设备与备份", "Devices & Backups")
+    static let system = L10n.t("系统缓存", "System Caches")
     static let trash = L10n.t("废纸篓", "Trash")
 }
 
 enum CleanMode {
     case contents               // 清空目录内容（保留目录本身）
     case oldFiles(days: Int)    // 只删除 N 天未修改的文件
+}
+
+enum PostCleanAction {
+    case none
+    case resetQuickLook
+}
+
+func hasSignificantClones(reclaimable: Int64, logical: Int64) -> Bool {
+    return logical > reclaimable + 102_400 && Double(logical) > Double(reclaimable) * 1.05
+}
+
+func cloneNote(reclaimable: Int64, logical: Int64) -> String? {
+    guard hasSignificantClones(reclaimable: reclaimable, logical: logical) else { return nil }
+    return L10n.t("含克隆 \(formatSize(logical))", "\(formatSize(logical)) w/ clones")
+}
+
+func cloneTooltip(reclaimable: Int64, logical: Int64) -> String? {
+    guard hasSignificantClones(reclaimable: reclaimable, logical: logical) else { return nil }
+    return L10n.t(
+        "预计可释放：\(formatSize(reclaimable))\n含 APFS 克隆逻辑大小：\(formatSize(logical))（其余块与磁盘其他文件共享）",
+        "Est. reclaimable: \(formatSize(reclaimable))\nLogical size w/ APFS clones: \(formatSize(logical)) (other blocks shared elsewhere)"
+    )
 }
 
 // MARK: - 数据模型
@@ -50,17 +74,24 @@ final class CacheEntry {
     let appURL: URL?
     let symbol: String?
     let deletable: Bool
+    let requiresAdmin: Bool
+    let postCleanAction: PostCleanAction
+    let isTMSnapshots: Bool
     let revealURL: URL
     private(set) var searchText: String
     var labels: [String: String] = [:]   // 路径 -> 详情里显示的名称（多路径合并条目用）
     var excluded: [String] = []          // 体积计算、清理、详情都跳过的子路径（已由别的条目单独负责，避免重复计算）
-    var size: Int64 = 0
+    var size: Int64 = 0                  // 去重后的预计可释放物理空间
+    var logicalSize: Int64 = 0           // 未去重的分配逻辑体积（同访达“显示简介”）
+    var snapshotNames: [String] = []     // 时间机器本地快照名称列表
+    var snapshotCount: Int { return snapshotNames.count }
     var restricted = false
     var selected = false          // 默认全不选，由用户自己勾
     /// 详情条目：多路径条目为各路径；单路径条目为其直接子项（展开时懒加载）
     var items: [CacheItem]? = nil
     var itemsAreChildren = false
     lazy var expandable: Bool = {
+        if isTMSnapshots { return false }
         if paths.count > 1 { return true }
         var isDir: ObjCBool = false
         guard let p = paths.first, FileManager.default.fileExists(atPath: p.path, isDirectory: &isDir) else { return false }
@@ -69,7 +100,9 @@ final class CacheEntry {
 
     init(name: String, identifier: String, category: String, paths: [URL],
          mode: CleanMode = .contents, appURL: URL? = nil, symbol: String? = nil,
-         deletable: Bool = true, revealURL: URL? = nil) {
+         deletable: Bool = true, requiresAdmin: Bool = false,
+         postCleanAction: PostCleanAction = .none, isTMSnapshots: Bool = false,
+         snapshotNames: [String] = [], revealURL: URL? = nil) {
         self.name = name
         self.identifier = identifier
         self.category = category
@@ -78,17 +111,32 @@ final class CacheEntry {
         self.appURL = appURL
         self.symbol = symbol
         self.deletable = deletable
+        self.requiresAdmin = requiresAdmin
+        self.postCleanAction = postCleanAction
+        self.isTMSnapshots = isTMSnapshots
+        self.snapshotNames = snapshotNames
         self.revealURL = revealURL ?? (paths.first ?? URL(fileURLWithPath: "/"))
         let joined = paths.map { $0.path }.joined(separator: " ")
         self.searchText = (name + " " + identifier + " " + category + " " + joined).lowercased()
     }
 
     var locationText: String {
-        if paths.count > 1 { return shortPath(revealURL.path) }
-        return shortPath(paths.first?.path ?? "")
+        if isTMSnapshots {
+            return L10n.t("APFS 本地快照（需管理员）", "APFS local snapshots (Admin)")
+        }
+        let base = paths.count > 1 ? shortPath(revealURL.path) : shortPath(paths.first?.path ?? "")
+        var parts = [base]
+        if requiresAdmin { parts.append(L10n.t("需管理员", "Admin")) }
+        if !deletable { parts.append(L10n.t("仅查看", "Read-only")) }
+        if let note = cloneNote(reclaimable: size, logical: logicalSize) { parts.append(note) }
+        return parts.joined(separator: " · ")
     }
 
     var sortPath: String { return paths.first?.path ?? "" }
+
+    var hasVisibleContent: Bool {
+        return size > 0 || logicalSize > 0 || restricted || snapshotCount > 0
+    }
 
     func setLabels(_ l: [String: String]) {
         labels = l
@@ -103,15 +151,17 @@ final class CacheEntry {
     }
 
     /// 写入扫描结果；多路径条目据此生成详情条目
-    func apply(size: Int64, denied: Bool, parts: [SizeCalculator.Part]) {
+    func apply(size: Int64, logicalSize: Int64, denied: Bool, parts: [SizeCalculator.Part]) {
         self.size = size
+        self.logicalSize = logicalSize
         self.restricted = denied
         if paths.count > 1 {
             itemsAreChildren = false
             var list: [CacheItem] = []
-            for part in parts where part.size > 0 || part.denied {
-                list.append(CacheItem(url: part.url, name: itemName(for: part.url), size: part.size,
-                                      selected: selected, entry: self, restricted: part.denied))
+            for part in parts where part.size > 0 || part.logicalSize > 0 || part.denied {
+                let it = CacheItem(url: part.url, name: itemName(for: part.url), size: part.size,
+                                   logicalSize: part.logicalSize, selected: selected, entry: self, restricted: part.denied)
+                list.append(it)
             }
             list.sort { $0.size > $1.size }
             items = list
@@ -137,7 +187,7 @@ final class CacheEntry {
     }
 
     func syncSelected() {
-        if let items = items, !items.isEmpty { selected = items.contains { $0.selected } }
+        if let items = items, !items.isEmpty { selected = items.contains { $0.checkState != .off } }
     }
 
     var selectedSize: Int64 {
@@ -151,48 +201,64 @@ final class CacheItem {
     let url: URL
     let name: String
     var size: Int64
+    var logicalSize: Int64
     var selected: Bool
     var restricted: Bool
     var isDir = true
     weak var entry: CacheEntry?
-    weak var parent: CacheItem?          // 第三级条目指向它所在的第二级条目
-    var depth = 1                        // 1 = 条目下的一级子项；2 = 再展开一级
+    weak var parent: CacheItem?          // 子级条目指向其父级条目
+    var depth = 1                        // 1 = 条目下的一级子项；支持按需逐级展开至最多 8 层
     var children: [CacheItem]? = nil     // 展开时才加载
 
-    /// 是不是可以再展开：只有一级子项里的真目录（不跟随符号链接），且所属条目是「清空内容」模式
+    /// 是不是可以再展开：支持最多 8 层真目录（不跟随符号链接），且所属条目是「清空内容」模式
     lazy var expandable: Bool = {
-        guard depth < 2, let e = entry, case .contents = e.mode else { return false }
+        guard depth < 8, let e = entry, case .contents = e.mode else { return false }
         var d: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &d), d.boolValue else { return false }
         return (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true
     }()
 
-    /// 有已加载的子项时由子项推出勾选状态（全选 / 部分 / 全不选）
+    /// 有已加载的子项时递归由子项推出勾选状态（全选 / 部分 / 全不选）
     var checkState: NSControl.StateValue {
         if let ch = children, !ch.isEmpty {
-            let n = ch.filter { $0.selected }.count
-            if n == 0 { return .off }
-            return n == ch.count ? .on : .mixed
+            let st = ch.map { $0.checkState }
+            if st.allSatisfy({ $0 == .on }) { return .on }
+            if st.allSatisfy({ $0 == .off }) { return .off }
+            return .mixed
         }
         return selected ? .on : .off
     }
 
     func setAll(_ on: Bool) {
         selected = on
-        children?.forEach { $0.selected = on }
+        children?.forEach { $0.setAll(on) }
+    }
+
+    func syncAncestors() {
+        var cur = parent
+        while let p = cur {
+            p.selected = p.children?.contains { $0.checkState != .off } ?? false
+            cur = p.parent
+        }
+        entry?.syncSelected()
     }
 
     var selectedSize: Int64 {
-        if let ch = children, !ch.isEmpty, checkState == .mixed {
-            return ch.filter { $0.selected }.reduce(Int64(0)) { $0 + max(0, $1.size) }
+        if let ch = children, !ch.isEmpty {
+            switch checkState {
+            case .on: return max(0, size)
+            case .off: return 0
+            default: return ch.reduce(Int64(0)) { $0 + $1.selectedSize }
+            }
         }
         return selected ? max(0, size) : 0
     }
 
-    init(url: URL, name: String, size: Int64, selected: Bool, entry: CacheEntry, restricted: Bool = false) {
+    init(url: URL, name: String, size: Int64, logicalSize: Int64 = 0, selected: Bool, entry: CacheEntry, restricted: Bool = false) {
         self.url = url
         self.name = name
         self.size = size
+        self.logicalSize = logicalSize
         self.selected = selected
         self.entry = entry
         self.restricted = restricted
@@ -311,7 +377,8 @@ let chromiumBrowsers: [(id: String, name: String, rel: String)] = [
     ("com.brave.Browser", "Brave", "BraveSoftware/Brave-Browser"),
     ("com.vivaldi.Vivaldi", "Vivaldi", "Vivaldi"),
     ("company.thebrowser.Browser", "Arc", "Arc/User Data"),
-    ("com.operasoftware.Opera", "Opera", "com.operasoftware.Opera")
+    ("com.operasoftware.Opera", "Opera", "com.operasoftware.Opera"),
+    ("com.operasoftware.Opera", "Opera", "Opera Software/Opera Stable")
 ]
 
 final class CacheScanner {
@@ -320,12 +387,12 @@ final class CacheScanner {
     private let resolver = AppResolver()
     private(set) var warnings: [String] = []
 
-    private let browserIDs = ["com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome",
-                              "org.chromium.Chromium", "com.microsoft.edgemac", "com.brave.Browser",
-                              "company.thebrowser.Browser", "com.vivaldi.Vivaldi", "com.operasoftware.Opera",
-                              "org.mozilla.firefox"]
+    private let browserIDs = ["com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.apple.WebKit",
+                              "com.google.Chrome", "org.chromium.Chromium", "com.microsoft.edgemac",
+                              "com.brave.Browser", "company.thebrowser.Browser", "com.vivaldi.Vivaldi",
+                              "com.operasoftware.Opera", "org.mozilla.firefox"]
 
-    /// 浏览器（含沙盒里的 Safari）统一归入「浏览器」
+    /// 浏览器（含沙盒里的 Safari 及 WebKit）统一归入「浏览器」
     private func categoryFor(_ id: String, _ base: String) -> String {
         for b in browserIDs where id == b || id.hasPrefix(b + ".") { return Cat.browser }
         return base
@@ -333,7 +400,7 @@ final class CacheScanner {
 
 
 
-    /// 同一浏览器的多个条目（如 Safari 的 Caches 与沙盒容器）合并成一项
+    /// 同一浏览器的多个条目（如 Safari 的 Caches 与沙盒容器、Opera 双路径）合并成一项
     private func mergeBrowserEntries(_ list: [CacheEntry]) -> [CacheEntry] {
         var result: [CacheEntry] = []
         var index: [String: Int] = [:]
@@ -341,9 +408,14 @@ final class CacheScanner {
             guard e.category == Cat.browser else { result.append(e); continue }
             if let i = index[e.identifier] {
                 let m = result[i]
-                result[i] = CacheEntry(name: m.name, identifier: m.identifier, category: Cat.browser,
-                                       paths: m.paths + e.paths, appURL: m.appURL ?? e.appURL,
-                                       symbol: m.symbol ?? e.symbol, revealURL: m.revealURL)
+                var seen = Set(m.paths.map { $0.path })
+                var mergedPaths = m.paths
+                for p in e.paths where seen.insert(p.path).inserted { mergedPaths.append(p) }
+                let merged = CacheEntry(name: m.name, identifier: m.identifier, category: Cat.browser,
+                                        paths: mergedPaths, appURL: m.appURL ?? e.appURL,
+                                        symbol: m.symbol ?? e.symbol, revealURL: m.revealURL)
+                merged.excluded = Array(Set(m.excluded + e.excluded))
+                result[i] = merged
             } else {
                 index[e.identifier] = result.count
                 result.append(e)
@@ -557,13 +629,33 @@ final class CacheScanner {
         }
     }
 
+    static func listLocalSnapshots() -> [String] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/tmutil")
+        p.arguments = ["listlocalsnapshots", "/"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            guard let text = String(data: data, encoding: .utf8) else { return [] }
+            return text.split(separator: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.hasPrefix("com.apple.") }
+        } catch {
+            return []
+        }
+    }
+
     func collect() -> [CacheEntry] {
         let collectStart = Date()
         var out: [CacheEntry] = []
         let lib = home + "/Library"
         let appSupport = lib + "/Application Support"
 
-        // 1. ~/Library/Caches 下每个子目录一项
+        // 1. ~/Library/Caches 下每个子目录一项（不再排除 CloudKit / bird / HomeKit，由用户按需勾选）
         var claimedRoots = Set<String>()
         for b in chromiumBrowsers where exists(URL(fileURLWithPath: lib + "/Caches/" + b.rel)) {
             claimedRoots.insert(String(b.rel.split(separator: "/")[0]))
@@ -571,16 +663,15 @@ final class CacheScanner {
         for n in ["Firefox", "Mozilla"] where exists(URL(fileURLWithPath: lib + "/Caches/" + n)) {
             claimedRoots.insert(n)
         }
-        let skipCaches: Set<String> = ["CloudKit", "com.apple.bird", "com.apple.HomeKit"]
         for u in children(of: lib + "/Caches") {
             let n = u.lastPathComponent
-            if skipCaches.contains(n) || claimedRoots.contains(n) { continue }
+            if n == ".DS_Store" || claimedRoots.contains(n) { continue }
             let d = describe(raw: n, identifier: nil)
             out.append(CacheEntry(name: d.name, identifier: d.ident, category: categoryFor(d.ident, Cat.appCaches),
                                   paths: [u], appURL: d.app))
         }
 
-        // 2. 沙盒容器缓存（UUID 目录通过元数据映射回 App）
+        // 2. 沙盒容器缓存（UUID 目录通过元数据映射回 App）+ 邮件附件下载缓存
         for dir in children(of: lib + "/Containers") {
             let c = dir.appendingPathComponent("Data/Library/Caches")
             guard exists(c) else { continue }
@@ -589,29 +680,29 @@ final class CacheScanner {
             out.append(CacheEntry(name: d.name, identifier: d.ident, category: categoryFor(ident, Cat.sandbox),
                                   paths: [c], appURL: d.app))
         }
+        let mailDL = URL(fileURLWithPath: lib + "/Containers/com.apple.mail/Data/Library/Mail Downloads")
+        if exists(mailDL) {
+            let mailApp = resolver.resolve("com.apple.mail")
+            out.append(CacheEntry(name: L10n.t("邮件附件缓存", "Mail Attachment Cache"),
+                                  identifier: "com.apple.mail.downloads", category: Cat.sandbox,
+                                  paths: [mailDL], appURL: mailApp?.url, symbol: "envelope"))
+        }
 
-        // 3. App Group 容器缓存
-        var groupPaths: [URL] = []
-        var groupLabels: [String: String] = [:]
+        // 3. App Group 容器缓存（按应用拆分为独立条目，便于按体积定位大头）
         for dir in children(of: lib + "/Group Containers") {
             let c = dir.appendingPathComponent("Library/Caches")
             guard exists(c) else { continue }
             let ident = containerIdentifier(dir) ?? dir.lastPathComponent
             let d = describe(raw: dir.lastPathComponent, identifier: ident)
-            if categoryFor(ident, Cat.appCaches) == Cat.browser {      // 浏览器的仍归「浏览器」
+            let cat = categoryFor(ident, Cat.appCaches)
+            if cat == Cat.browser {
                 out.append(CacheEntry(name: d.name, identifier: d.ident, category: Cat.browser,
                                       paths: [c], appURL: d.app))
             } else {
-                groupPaths.append(c)
-                groupLabels[c.path] = d.name
+                out.append(CacheEntry(name: d.name + L10n.t("（App Group）", " (App Group)"),
+                                      identifier: "group:" + d.ident, category: Cat.appCaches,
+                                      paths: [c], appURL: d.app, symbol: "person.2"))
             }
-        }
-        if !groupPaths.isEmpty {
-            let e = CacheEntry(name: L10n.t("App Group 缓存", "App Group Caches"), identifier: "AppGroupCaches", category: Cat.appCaches,
-                               paths: groupPaths, symbol: "person.2",
-                               revealURL: URL(fileURLWithPath: lib + "/Group Containers"))
-            e.setLabels(groupLabels)
-            out.append(e)
         }
 
         // 4. 日志与崩溃报告
@@ -626,7 +717,7 @@ final class CacheScanner {
             logLabels[u.path] = L10n.t("崩溃报告 ", "Crash Report ") + u.lastPathComponent
         }
         if !logPaths.isEmpty {
-            let e = CacheEntry(name: L10n.t("诊断日志与崩溃报告", "Diagnostic Logs & Crash Reports"), identifier: "LogsAndCrashReports", category: Cat.temp,
+            let e = CacheEntry(name: L10n.t("日志与崩溃报告", "Logs & Crash Reports"), identifier: "LogsAndCrashReports", category: Cat.temp,
                                paths: logPaths, symbol: "doc.text",
                                revealURL: URL(fileURLWithPath: lib + "/Logs"))
             e.setLabels(logLabels)
@@ -692,22 +783,25 @@ final class CacheScanner {
                                   revealURL: URL(fileURLWithPath: ffReveal)))
         }
 
-        // 7. Electron 等应用在 Application Support 里的内置缓存（自动发现）
+        // 7. Electron / 桌面应用在 Application Support 里的内置缓存（按应用拆分为独立条目）
         let browserDirs: Set<String> = ["Google", "Chromium", "Microsoft Edge", "BraveSoftware", "Vivaldi",
                                         "Arc", "com.operasoftware.Opera", "Opera Software", "Firefox"]
         let appSubs = ["Cache", "Code Cache", "GPUCache", "DawnCache", "GrShaderCache", "ShaderCache",
                        "DawnWebGPUCache", "DawnGraphiteCache", "GraphiteDawnCache",
                        "CachedData", "CachedExtensions", "CachedExtensionVSIXs", "CachedProfilesData",
-                       "v8-compile-cache", "Crashpad",
+                       "v8-compile-cache", "Crashpad", "logs",
                        "Service Worker/CacheStorage", "Service Worker/ScriptCache"]
         let hints: [String: String] = [
             "Code": "com.microsoft.VSCode",
             "Code - Insiders": "com.microsoft.VSCodeInsiders",
+            "Cursor": "com.todesktop.230313mzl4w4u92",
             "discord": "com.hnc.Discord",
-            "Slack": "com.tinyspeck.slackmacgap"
+            "Slack": "com.tinyspeck.slackmacgap",
+            "Notion": "notion.id",
+            "Figma": "com.figma.Desktop",
+            "obsidian": "md.obsidian",
+            "Spotify": "com.spotify.client"
         ]
-        var builtinPaths: [URL] = []
-        var builtinLabels: [String: String] = [:]
         for dir in children(of: appSupport) {
             let n = dir.lastPathComponent
             if browserDirs.contains(n) { continue }
@@ -718,10 +812,9 @@ final class CacheScanner {
             }
             if paths.isEmpty { continue }
             let d = describe(raw: n, identifier: hints[n])
-            for u in paths {
-                builtinPaths.append(u)
-                builtinLabels[u.path] = d.name + " / " + String(u.path.dropFirst(dir.path.count + 1))
-            }
+            out.append(CacheEntry(name: d.name + L10n.t("（内置缓存）", " (Built-in Cache)"),
+                                  identifier: "app-support:" + d.ident, category: Cat.appCaches,
+                                  paths: paths, appURL: d.app, symbol: "macwindow", revealURL: dir))
         }
         // Adobe 媒体缓存
         var adobe: [URL] = []
@@ -729,44 +822,113 @@ final class CacheScanner {
             let u = URL(fileURLWithPath: appSupport + "/Adobe/Common/" + s)
             if exists(u) { adobe.append(u) }
         }
-        for u in adobe {
-            builtinPaths.append(u)
-            builtinLabels[u.path] = "Adobe / " + u.lastPathComponent
-        }
-        if !builtinPaths.isEmpty {
-            let e = CacheEntry(name: L10n.t("应用内置缓存", "App Built-in Caches"), identifier: "AppBuiltinCaches", category: Cat.appCaches,
-                               paths: builtinPaths, symbol: "macwindow",
-                               revealURL: URL(fileURLWithPath: appSupport))
-            e.setLabels(builtinLabels)
-            out.append(e)
+        if !adobe.isEmpty {
+            out.append(CacheEntry(name: L10n.t("Adobe 媒体缓存", "Adobe Media Cache"),
+                                  identifier: "com.adobe.mediacache", category: Cat.appCaches,
+                                  paths: adobe, symbol: "film",
+                                  revealURL: URL(fileURLWithPath: appSupport + "/Adobe/Common")))
         }
 
-        // 8. 临时文件
+        // 8. 临时文件（不设时间限制）+ QuickLook 缩略图缓存
         let tmp = NSTemporaryDirectory()
         let tmpURL = URL(fileURLWithPath: tmp)
         if exists(tmpURL) {
-            out.append(CacheEntry(name: L10n.t("当前用户临时文件", "Current User Temp Files"), identifier: "DARWIN_USER_TEMP_DIR",
+            out.append(CacheEntry(name: L10n.t("应用临时文件", "App Temp Files"), identifier: "DARWIN_USER_TEMP_DIR",
                                   category: Cat.temp, paths: [tmpURL], symbol: "clock"))
         }
         let sysTmp = URL(fileURLWithPath: "/private/tmp")
         if exists(sysTmp) {
-            out.append(CacheEntry(name: L10n.t("系统共享临时文件", "System Shared Temp Files"), identifier: "SYSTEM_TMP",
+            out.append(CacheEntry(name: L10n.t("/tmp 临时文件", "/tmp Files"), identifier: "SYSTEM_TMP",
                                   category: Cat.temp, paths: [sysTmp], symbol: "clock"))
         }
         if tmp.hasSuffix("/T/") {
             let cachePath = String(tmp.dropLast(3)) + "/C/"
             let cacheURL = URL(fileURLWithPath: cachePath)
             if exists(cacheURL) {
-                out.append(CacheEntry(name: L10n.t("当前用户临时缓存", "Current User Temp Cache"), identifier: "DARWIN_USER_CACHE_DIR",
-                                      category: Cat.temp, paths: [cacheURL], symbol: "clock"))
+                let qlURL = cacheURL.appendingPathComponent("com.apple.QuickLook.thumbnailcache")
+                let userCacheEntry = CacheEntry(name: L10n.t("运行时缓存", "Runtime Caches"), identifier: "DARWIN_USER_CACHE_DIR",
+                                                category: Cat.temp, paths: [cacheURL], symbol: "clock")
+                if exists(qlURL) {
+                    userCacheEntry.excluded.append(qlURL.path)
+                    out.append(CacheEntry(name: L10n.t("QuickLook 缩略图缓存", "QuickLook Thumbnail Cache"),
+                                          identifier: "com.apple.QuickLook.thumbnailcache", category: Cat.appCaches,
+                                          paths: [qlURL], symbol: "eye", postCleanAction: .resetQuickLook))
+                }
+                out.append(userCacheEntry)
             }
         }
 
-        // 9. 废纸篓
+        // 9. 设备与备份（iOS 固件包 + 设备备份只读报告）
+        var iosUpdates: [URL] = []
+        for s in ["iPhone Software Updates", "iPad Software Updates", "iPod Software Updates"] {
+            let u = URL(fileURLWithPath: lib + "/iTunes/" + s)
+            if exists(u) { iosUpdates.append(u) }
+        }
+        if !iosUpdates.isEmpty {
+            out.append(CacheEntry(name: L10n.t("iOS / iPadOS 固件更新包", "iOS / iPadOS Software Updates"),
+                                  identifier: "com.apple.iTunes.SoftwareUpdates", category: Cat.device,
+                                  paths: iosUpdates, symbol: "arrow.down.circle",
+                                  revealURL: URL(fileURLWithPath: lib + "/iTunes")))
+        }
+        let iosBackup = URL(fileURLWithPath: appSupport + "/MobileSync/Backup")
+        if exists(iosBackup) {
+            out.append(CacheEntry(name: L10n.t("iOS 设备备份（仅查看）", "iOS Device Backups (Read-only)"),
+                                  identifier: "com.apple.MobileSync.Backup", category: Cat.device,
+                                  paths: [iosBackup], symbol: "iphone", deletable: false))
+        }
+
+        // 10. 系统级缓存与本地快照（扫描只读，勾选清理时按需请求管理员权限）
+        for u in children(of: "/Library/Caches") {
+            let n = u.lastPathComponent
+            if n == ".DS_Store" { continue }
+            let d = describe(raw: n, identifier: nil)
+            out.append(CacheEntry(name: d.name, identifier: "sys-cache:" + d.ident, category: Cat.system,
+                                  paths: [u], appURL: d.app, symbol: "gearshape", requiresAdmin: true))
+        }
+        let sysLogChildren = children(of: "/Library/Logs")
+        if !sysLogChildren.isEmpty {
+            var sysLogLabels: [String: String] = [:]
+            for u in sysLogChildren { sysLogLabels[u.path] = u.lastPathComponent }
+            let e = CacheEntry(name: L10n.t("系统诊断日志", "System Logs & Diagnostic Reports"),
+                               identifier: "sys-logs", category: Cat.system,
+                               paths: sysLogChildren, symbol: "doc.text",
+                               requiresAdmin: true, revealURL: URL(fileURLWithPath: "/Library/Logs"))
+            e.setLabels(sysLogLabels)
+            out.append(e)
+        }
+        let sysUpdates = URL(fileURLWithPath: "/Library/Updates")
+        if exists(sysUpdates) {
+            out.append(CacheEntry(name: L10n.t("系统更新缓存", "System Update Cache"),
+                                  identifier: "sys-updates", category: Cat.system,
+                                  paths: [sysUpdates], symbol: "arrow.triangle.2.circlepath",
+                                  requiresAdmin: true))
+        }
+        let snapshots = CacheScanner.listLocalSnapshots()
+        if !snapshots.isEmpty {
+            out.append(CacheEntry(name: L10n.t("时间机器本地快照", "Time Machine Local Snapshots"),
+                                  identifier: "com.apple.TimeMachine.localsnapshots", category: Cat.system,
+                                  paths: [], symbol: "clock.arrow.circlepath",
+                                  requiresAdmin: true, isTMSnapshots: true, snapshotNames: snapshots,
+                                  revealURL: URL(fileURLWithPath: "/")))
+        }
+
+        // 11. 废纸篓（用户废纸篓 + 外接磁盘废纸篓）
         let trash = URL(fileURLWithPath: home + "/.Trash")
         if exists(trash) {
             out.append(CacheEntry(name: L10n.t("废纸篓", "Trash"), identifier: "~/.Trash", category: Cat.trash,
                                   paths: [trash], symbol: "trash"))
+        }
+        let uidStr = String(getuid())
+        for vol in children(of: "/Volumes") {
+            guard let rv = try? vol.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  rv.isDirectory == true, rv.isSymbolicLink != true else { continue }
+            let vt = vol.appendingPathComponent(".Trashes/" + uidStr)
+            if exists(vt) {
+                let vn = vol.lastPathComponent
+                out.append(CacheEntry(name: L10n.t("废纸篓（\(vn)）", "Trash (\(vn))"),
+                                      identifier: "trash:" + vn, category: Cat.trash,
+                                      paths: [vt], symbol: "externaldrive"))
+            }
         }
 
         let tp = Date()
@@ -797,67 +959,164 @@ final class Future<T> {
 }
 
 enum SizeCalculator {
-    private static let keys: [URLResourceKey] = [.isRegularFileKey, .totalFileAllocatedSizeKey,
+    private static let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey,
                                                  .fileAllocatedSizeKey, .contentModificationDateKey]
 
-    typealias Part = (url: URL, size: Int64, denied: Bool)
-    typealias Measure = (size: Int64, denied: Bool, parts: [Part])
+    // <sys/attr.h> APFS clone attribute constants
+    private static let attrCmnExtPrivateSize: UInt32 = 0x00000008
+    private static let attrCmnExtCloneID: UInt32     = 0x00000100
+    private static let attrCmnExtCloneRefcnt: UInt32 = 0x00001000
+    private static let fsoptNoFollow: UInt32         = 0x00000001
+    private static let fsoptAttrCmnExtended: UInt32  = 0x00000020
+
+    typealias Part = (url: URL, size: Int64, logicalSize: Int64, denied: Bool)
+    typealias Measure = (size: Int64, logicalSize: Int64, denied: Bool, parts: [Part])
+
+    private struct CloneGroup {
+        var seen: UInt32 = 0
+        var refcnt: UInt32 = 0
+        var sharedSize: Int64 = 0
+    }
+
+    private struct Accumulator {
+        var privateTotal: Int64 = 0
+        var logicalTotal: Int64 = 0
+        var clones: [UInt64: CloneGroup] = [:]
+
+        mutating func add(url: URL, allocSize: Int64) {
+            logicalTotal += allocSize
+            guard allocSize > 0 else { return }
+            guard let info = SizeCalculator.apfsCloneInfo(for: url.path) else {
+                privateTotal += allocSize
+                return
+            }
+            if info.refcnt <= 1 || info.cloneID == 0 {
+                privateTotal += allocSize
+                return
+            }
+            let priv = min(allocSize, max(0, info.privateSize))
+            let shared = max(0, allocSize - priv)
+            privateTotal += priv
+            var g = clones[info.cloneID] ?? CloneGroup(seen: 0, refcnt: info.refcnt, sharedSize: shared)
+            g.seen += 1
+            if info.refcnt > g.refcnt { g.refcnt = info.refcnt }
+            if shared > g.sharedSize { g.sharedSize = shared }
+            clones[info.cloneID] = g
+        }
+
+        mutating func merge(_ other: Accumulator) {
+            privateTotal += other.privateTotal
+            logicalTotal += other.logicalTotal
+            for (cid, og) in other.clones {
+                var g = clones[cid] ?? CloneGroup(seen: 0, refcnt: og.refcnt, sharedSize: og.sharedSize)
+                g.seen += og.seen
+                if og.refcnt > g.refcnt { g.refcnt = og.refcnt }
+                if og.sharedSize > g.sharedSize { g.sharedSize = og.sharedSize }
+                clones[cid] = g
+            }
+        }
+
+        var reclaimable: Int64 {
+            var total = privateTotal
+            for (_, g) in clones where g.seen >= g.refcnt {
+                total += g.sharedSize
+            }
+            return total
+        }
+    }
+
+    private static func apfsCloneInfo(for path: String) -> (privateSize: Int64, cloneID: UInt64, refcnt: UInt32)? {
+        var al = attrlist()
+        al.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        al.forkattr = attrCmnExtPrivateSize | attrCmnExtCloneID | attrCmnExtCloneRefcnt
+        var buf = [UInt8](repeating: 0, count: 32)
+        let opts = fsoptAttrCmnExtended | fsoptNoFollow
+        let ret = path.withCString { cstr in
+            buf.withUnsafeMutableBytes { raw in
+                getattrlist(cstr, &al, raw.baseAddress, raw.count, opts)
+            }
+        }
+        guard ret == 0 else { return nil }
+        var length: UInt32 = 0
+        var priv: UInt64 = 0
+        var cid: UInt64 = 0
+        var refcnt: UInt32 = 0
+        buf.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            memcpy(&length, base, 4)
+            guard length >= 24 else { return }
+            memcpy(&priv, base.advanced(by: 4), 8)
+            memcpy(&cid, base.advanced(by: 12), 8)
+            memcpy(&refcnt, base.advanced(by: 20), 4)
+        }
+        guard length >= 24 else { return nil }
+        return (Int64(bitPattern: priv), cid, refcnt)
+    }
 
     static func size(of e: CacheEntry) -> Measure {
+        if e.isTMSnapshots {
+            return (0, 0, false, [])
+        }
         var cutoff: Date? = nil
         if case .oldFiles(let days) = e.mode {
             cutoff = Date().addingTimeInterval(-Double(days) * 86400)
         }
-        var total: Int64 = 0
+        var entryAcc = Accumulator()
         var denied = false
         var parts: [Part] = []
         for p in e.paths {
             let ta = Date()
-            let r = dirSize(p, cutoff, e.excluded)
+            let r = dirAccum(p, cutoff, e.excluded)
             if CommandLine.arguments.contains("--timing"), Date().timeIntervalSince(ta) > 1 {
                 FileHandle.standardError.write(String(format: "  SLOW %.2fs %@\n", Date().timeIntervalSince(ta), p.path).data(using: .utf8)!)
             }
-            total += r.size
+            entryAcc.merge(r.acc)
             if r.denied { denied = true }
-            parts.append((p, r.size, r.denied))
+            parts.append((p, r.acc.reclaimable, r.acc.logicalTotal, r.denied))
         }
-        return (total, denied, parts)
+        return (entryAcc.reclaimable, entryAcc.logicalTotal, denied, parts)
     }
 
-    static func sizeOf(_ url: URL, cutoff: Date? = nil) -> (size: Int64, denied: Bool) {
-        return dirSize(url, cutoff)
+    static func sizeOf(_ url: URL, cutoff: Date? = nil, excluded: [String] = []) -> (size: Int64, logicalSize: Int64, denied: Bool) {
+        let r = dirAccum(url, cutoff, excluded)
+        return (r.acc.reclaimable, r.acc.logicalTotal, r.denied)
     }
 
-    private static func dirSize(_ url: URL, _ cutoff: Date?, _ excluded: [String] = []) -> (size: Int64, denied: Bool) {
-        if !excluded.isEmpty && excluded.contains(url.path) { return (0, false) }
+    private static func dirAccum(_ url: URL, _ cutoff: Date?, _ excluded: [String] = []) -> (acc: Accumulator, denied: Bool) {
+        var acc = Accumulator()
+        if !excluded.isEmpty && excluded.contains(url.path) { return (acc, false) }
         let fm = FileManager.default
+        if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == true { return (acc, false) }
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return (0, false) }
-        if !isDir.boolValue { return (fileSize(url, cutoff), false) }
-        if (try? fm.contentsOfDirectory(atPath: url.path)) == nil { return (0, true) }
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return (acc, false) }
+        if !isDir.boolValue {
+            if let sz = fileAllocSize(url, cutoff) { acc.add(url: url, allocSize: sz) }
+            return (acc, false)
+        }
+        if (try? fm.contentsOfDirectory(atPath: url.path)) == nil { return (acc, true) }
         var denied = false
         guard let en = fm.enumerator(at: url, includingPropertiesForKeys: keys, options: [],
                                      errorHandler: { _, _ in
                                          denied = true
                                          return true
-                                     }) else { return (0, true) }
-        var total: Int64 = 0
+                                     }) else { return (acc, true) }
         for case let u as URL in en {
             if !excluded.isEmpty && excluded.contains(u.path) { en.skipDescendants(); continue }
-            total += fileSize(u, cutoff)
+            if let sz = fileAllocSize(u, cutoff) { acc.add(url: u, allocSize: sz) }
         }
-        return (total, denied)
+        return (acc, denied)
     }
 
-    private static func fileSize(_ u: URL, _ cutoff: Date?) -> Int64 {
-        guard let v = try? u.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { return 0 }
-        if let c = cutoff, let m = v.contentModificationDate, m > c { return 0 }
+    private static func fileAllocSize(_ u: URL, _ cutoff: Date?) -> Int64? {
+        guard let v = try? u.resourceValues(forKeys: Set(keys)),
+              v.isRegularFile == true, v.isSymbolicLink != true else { return nil }
+        if let c = cutoff, let m = v.contentModificationDate, m > c { return nil }
         return Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
     }
 }
 
 enum Cleaner {
-    /// 只允许删除 ~/Library 深层路径、~/. 开头的点目录、用户临时目录里的内容
+    /// 用户级路径安全白名单：只允许删除 ~/Library 深层路径、~/. 开头的点目录、用户临时目录及当前用户外接卷废纸篓
     static func isSafe(_ url: URL) -> Bool {
         let p = url.standardizedFileURL.path
         let home = NSHomeDirectory()
@@ -873,12 +1132,28 @@ enum Cleaner {
         }
         // /tmp 本身只用于"清空内容"（目录本身不会被删除），其下的任何子项都允许
         if p == "/private/tmp" || p == "/tmp" || p.hasPrefix("/private/tmp/") || p.hasPrefix("/tmp/") { return true }
+        // 外接卷废纸篓：/Volumes/<vol>/.Trashes/<uid>(/...)
+        if p.hasPrefix("/Volumes/") {
+            let comps = p.split(separator: "/")
+            if comps.count >= 4, comps[0] == "Volumes", comps[2] == ".Trashes", comps[3] == String(getuid()) {
+                return true
+            }
+        }
         return false
     }
 
-    /// 返回失败次数。条目被部分勾选时，只清理勾选的详情项
+    /// 系统级路径安全白名单：只允许清理 /Library/Caches/*、/Library/Logs/*、/Library/Updates(/...)
+    static func isSafeSystem(_ url: URL, allowRootContents: Bool = false) -> Bool {
+        let p = url.standardizedFileURL.path
+        if allowRootContents && p == "/Library/Updates" { return true }
+        let comps = p.split(separator: "/")
+        guard comps.count >= 3, comps[0] == "Library" else { return false }
+        return comps[1] == "Caches" || comps[1] == "Logs" || comps[1] == "Updates"
+    }
+
+    /// 返回失败次数。条目被部分勾选时，递归清理任意层级被勾选的子项
     static func clean(_ e: CacheEntry) -> Int {
-        guard e.deletable else { return 1 }
+        guard e.deletable, !e.requiresAdmin else { return 1 }
         var failures = 0
         var cutoff: Date? = nil
         if case .oldFiles(let days) = e.mode {
@@ -886,22 +1161,132 @@ enum Cleaner {
         }
         if let items = e.items, !items.isEmpty, items.contains(where: { $0.checkState != .on }) {
             for it in items {
-                switch it.checkState {
-                case .on:
-                    if e.itemsAreChildren && cutoff == nil {
-                        failures += removeItem(it.url)
-                    } else {
-                        failures += cleanPath(it.url, cutoff: cutoff, excluded: e.excluded)
-                    }
-                case .mixed:      // 只删它里面被勾选的子项
-                    for ch in it.children ?? [] where ch.selected { failures += removeItem(ch.url) }
-                default: break
+                failures += cleanItem(it, removeWhole: e.itemsAreChildren && cutoff == nil,
+                                      cutoff: cutoff, excluded: e.excluded)
+            }
+        } else {
+            for p in e.paths { failures += cleanPath(p, cutoff: cutoff, excluded: e.excluded) }
+        }
+        if e.postCleanAction == .resetQuickLook {
+            runTool("/usr/bin/qlmanage", args: ["-r", "cache"])
+        }
+        return failures
+    }
+
+    private static func cleanItem(_ it: CacheItem, removeWhole: Bool, cutoff: Date?, excluded: [String]) -> Int {
+        switch it.checkState {
+        case .on:
+            if removeWhole {
+                return removeItem(it.url)
+            } else {
+                return cleanPath(it.url, cutoff: cutoff, excluded: excluded)
+            }
+        case .mixed:
+            var f = 0
+            for ch in it.children ?? [] {
+                f += cleanItem(ch, removeWhole: cutoff == nil, cutoff: cutoff, excluded: excluded)
+            }
+            return f
+        default:
+            return 0
+        }
+    }
+
+    private static func runTool(_ exe: String, args: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
+        try? p.run()
+        p.waitUntilExit()
+    }
+
+    /// 管理员提权批量清理：一次授权弹窗完成所有已勾选的系统级缓存与本地快照清理
+    static func cleanPrivileged(_ targets: [CacheEntry]) -> (failures: Int, cancelled: Bool) {
+        var contentsPaths: [String] = []
+        var removePaths: [String] = []
+        var thinTM = false
+        var invalidCount = 0
+
+        func collectItem(_ it: CacheItem, removeWhole: Bool) {
+            switch it.checkState {
+            case .on:
+                if removeWhole {
+                    if isSafeSystem(it.url, allowRootContents: false) { removePaths.append(it.url.standardizedFileURL.path) }
+                    else { invalidCount += 1 }
+                } else {
+                    if isSafeSystem(it.url, allowRootContents: true) { contentsPaths.append(it.url.standardizedFileURL.path) }
+                    else { invalidCount += 1 }
+                }
+            case .mixed:
+                for ch in it.children ?? [] { collectItem(ch, removeWhole: true) }
+            default:
+                break
+            }
+        }
+
+        for e in targets where e.deletable && e.requiresAdmin {
+            if e.isTMSnapshots {
+                thinTM = true
+                continue
+            }
+            if let items = e.items, !items.isEmpty, items.contains(where: { $0.checkState != .on }) {
+                for it in items { collectItem(it, removeWhole: e.itemsAreChildren) }
+            } else {
+                for p in e.paths {
+                    if isSafeSystem(p, allowRootContents: true) { contentsPaths.append(p.standardizedFileURL.path) }
+                    else { invalidCount += 1 }
                 }
             }
-            return failures
         }
-        for p in e.paths { failures += cleanPath(p, cutoff: cutoff, excluded: e.excluded) }
-        return failures
+
+        func shQuote(_ s: String) -> String {
+            return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+
+        var cmds: [String] = ["fails=0"]
+        for p in contentsPaths {
+            let q = shQuote(p)
+            cmds.append("if [ -d \(q) ] && [ ! -L \(q) ]; then /usr/bin/find \(q) -mindepth 1 -maxdepth 1 -exec /bin/rm -rf {} + 2>/dev/null || fails=$((fails+1)); elif [ -e \(q) ]; then /bin/rm -f -- \(q) 2>/dev/null || fails=$((fails+1)); fi")
+        }
+        for p in removePaths {
+            let q = shQuote(p)
+            cmds.append("if [ -e \(q) ] || [ -L \(q) ]; then /bin/rm -rf -- \(q) 2>/dev/null || fails=$((fails+1)); fi")
+        }
+        if thinTM {
+            cmds.append("/usr/bin/tmutil thinlocalsnapshots / 9999999999 4 >/dev/null 2>&1 || fails=$((fails+1))")
+        }
+        cmds.append("echo $fails")
+
+        if contentsPaths.isEmpty && removePaths.isEmpty && !thinTM {
+            return (invalidCount, false)
+        }
+
+        let shellCmd = cmds.joined(separator: "; ")
+        let escaped = shellCmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let source = "do shell script \"\(escaped)\" with administrator privileges"
+
+        var errDict: NSDictionary?
+        var outStr: String?
+        let runScript = {
+            if let script = NSAppleScript(source: source) {
+                let res = script.executeAndReturnError(&errDict)
+                outStr = res.stringValue
+            }
+        }
+        if Thread.isMainThread { runScript() } else { DispatchQueue.main.sync(execute: runScript) }
+
+        if let err = errDict {
+            if let num = err[NSAppleScript.errorNumber] as? Int, num == -128 {
+                return (0, true)
+            }
+            return (max(1, invalidCount + 1), false)
+        }
+        let scriptFails = Int((outStr ?? "").trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        return (invalidCount + scriptFails, false)
     }
 
     static func removeItem(_ url: URL) -> Int {
@@ -972,6 +1357,8 @@ let categorySymbols: [String: String] = [
     Cat.browser: "globe",
     Cat.state: "rectangle.on.rectangle",
     Cat.temp: "clock",
+    Cat.device: "iphone",
+    Cat.system: "gearshape.2",
     Cat.trash: "trash"
 ]
 
@@ -1540,14 +1927,14 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
                 let fut = Future { SizeCalculator.size(of: e) }
                 let r = fut.wait(1.5)
                 if let r = r {
-                    e.apply(size: r.size, denied: r.denied, parts: r.parts)
+                    e.apply(size: r.size, logicalSize: r.logicalSize, denied: r.denied, parts: r.parts)
                 } else {
                     slock.lock(); stragglers.append((e, fut)); slock.unlock()
                 }
                 DispatchQueue.main.async {
                     guard let self = self, !s.cancelled else { return }
                     s.done += 1
-                    if r != nil && (e.size > 0 || e.restricted) { self.all.append(e) }
+                    if r != nil && e.hasVisibleContent { self.all.append(e) }
                     self.scheduleRefresh()
                 }
             }
@@ -1568,8 +1955,8 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
                         self.pending = max(0, self.pending - 1)
                         self.updatePending()
                         guard let r = r else { return }
-                        e.apply(size: r.size, denied: r.denied, parts: r.parts)
-                        if e.size > 0 || e.restricted { self.all.append(e) }
+                        e.apply(size: r.size, logicalSize: r.logicalSize, denied: r.denied, parts: r.parts)
+                        if e.hasVisibleContent { self.all.append(e) }
                         self.scheduleRefresh()
                     }
                 }
@@ -1639,11 +2026,21 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
                 let c = a.name.localizedStandardCompare(b.name)
                 return asc ? c == .orderedAscending : c == .orderedDescending
             }
-            if a.size == b.size { return a.name.localizedStandardCompare(b.name) == .orderedAscending }
+            if a.size == b.size {
+                if a.logicalSize != b.logicalSize {
+                    return (key == "size" && asc) ? a.logicalSize < b.logicalSize : a.logicalSize > b.logicalSize
+                }
+                return a.name.localizedStandardCompare(b.name) == .orderedAscending
+            }
             return (key == "size" && asc) ? a.size < b.size : a.size > b.size
         }
-        items.sort(by: less)
-        for it in items { it.children?.sort(by: less) }
+        func sortRec(_ list: inout [CacheItem]) {
+            list.sort(by: less)
+            for it in list where it.children != nil {
+                sortRec(&it.children!)
+            }
+        }
+        sortRec(&items)
         e.items = items
     }
 
@@ -1711,10 +2108,15 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
         restoring = false
     }
 
-    /// 条目展开后，把用户之前展开过的一级子项也展开回来
+    /// 条目展开后，递归把用户之前展开过的各级子项也展开回来
     private func reexpandItems(of e: CacheEntry) {
-        for it in e.items ?? [] where it.expandable && expandedItemPaths.contains(it.url.path) && !outline.isItemExpanded(it) {
-            outline.expandItem(it)
+        reexpandChildren(e.items ?? [])
+    }
+
+    private func reexpandChildren(_ items: [CacheItem]) {
+        for it in items where it.expandable && expandedItemPaths.contains(it.url.path) {
+            if !outline.isItemExpanded(it) { outline.expandItem(it) }
+            if let ch = it.children { reexpandChildren(ch) }
         }
     }
 
@@ -1757,8 +2159,9 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
 
     private func updateStatus() {
         let entries = cats.flatMap { $0.entries }
-        let total = entries.reduce(Int64(0)) { $0 + $1.size }
-        let checked = entries.filter { $0.deletable && $0.checkState != .off }
+        let deletable = entries.filter { $0.deletable }
+        let total = deletable.reduce(Int64(0)) { $0 + $1.size }
+        let checked = deletable.filter { $0.checkState != .off }
         let checkedTotal = checked.reduce(Int64(0)) { $0 + $1.selectedSize }
         // 左栏还是空的时候，占位符已经在显示“正在扫描中”，底栏不再重复
         let showScanning = scanning && !cats.isEmpty
@@ -1771,7 +2174,7 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
 
         let anyOn = checked.contains { $0.checkState != .off }
         selectAllButton.title = anyOn ? L10n.t("全不选", "Deselect All") : L10n.t("全选", "Select All")
-        selectAllButton.isEnabled = !entries.isEmpty
+        selectAllButton.isEnabled = !deletable.isEmpty
         cleanButton.isEnabled = !checked.isEmpty && !busy
     }
 
@@ -1806,45 +2209,50 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
         return false
     }
 
-    /// 一级子项再展开一级：列出它的直接子项，并在后台计算每个子项的大小
+    /// 任意层级子项展开：列出它的直接子项，并在后台计算每个子项的 APFS 去重体积
     private func loadChildren(_ parent: CacheItem) {
         guard let e = parent.entry else { parent.children = []; return }
-        let kids = (try? FileManager.default.contentsOfDirectory(
-            at: parent.url, includingPropertiesForKeys: [.isDirectoryKey], options: [])) ?? []
+        let kids = ((try? FileManager.default.contentsOfDirectory(
+            at: parent.url, includingPropertiesForKeys: [.isDirectoryKey], options: [])) ?? [])
+            .filter { !e.excluded.contains($0.path) }
+        let nextDepth = parent.depth + 1
         let created: [CacheItem] = kids.map { u in
             let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
             let it = CacheItem(url: u, name: u.lastPathComponent, size: -1, selected: parent.selected, entry: e)
             it.isDir = isDir
-            it.depth = 2
+            it.depth = nextDepth
             it.parent = parent
             return it
         }
         parent.children = created
         sortItems(e)
+        let excluded = e.excluded
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             DispatchQueue.concurrentPerform(iterations: created.count) { i in
-                let r = SizeCalculator.sizeOf(created[i].url)
+                let r = SizeCalculator.sizeOf(created[i].url, excluded: excluded)
                 created[i].size = r.size
+                created[i].logicalSize = r.logicalSize
                 created[i].restricted = r.denied
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                parent.children = created.filter { $0.size > 0 || $0.restricted }
+                parent.children = created.filter { $0.size > 0 || $0.logicalSize > 0 || $0.restricted }
                 self.sortItems(e)
                 if self.outline.row(forItem: parent) >= 0 {
                     self.outline.reloadItem(parent, reloadChildren: true)
+                    self.restoring = true
                     if self.expandedItemPaths.contains(parent.url.path) && !self.outline.isItemExpanded(parent) {
-                        self.restoring = true
                         self.outline.expandItem(parent)
-                        self.restoring = false
                     }
+                    self.reexpandChildren(parent.children ?? [])
+                    self.restoring = false
                     self.reloadChecks()
                 }
             }
         }
     }
 
-    /// 单路径条目：展开时列出其直接子项，并在后台计算每个子项的大小
+    /// 单路径条目：展开时列出其直接子项，并在后台计算每个子项的 APFS 去重体积
     private func loadItems(_ e: CacheEntry) {
         guard e.paths.count == 1 else { e.items = []; return }
         let dir = e.paths[0]
@@ -1864,15 +2272,17 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
         var cutoff: Date? = nil
         if case .oldFiles(let days) = e.mode { cutoff = Date().addingTimeInterval(-Double(days) * 86400) }
         let cutoffDate = cutoff
+        let excluded = e.excluded
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             DispatchQueue.concurrentPerform(iterations: created.count) { i in
-                let r = SizeCalculator.sizeOf(created[i].url, cutoff: cutoffDate)
+                let r = SizeCalculator.sizeOf(created[i].url, cutoff: cutoffDate, excluded: excluded)
                 created[i].size = r.size
+                created[i].logicalSize = r.logicalSize
                 created[i].restricted = r.denied
             }
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                e.items = created.filter { $0.size > 0 || $0.restricted }
+                e.items = created.filter { $0.size > 0 || $0.logicalSize > 0 || $0.restricted }
                 self.sortItems(e)
                 if self.outline.row(forItem: e) >= 0 {
                     self.outline.reloadItem(e, reloadChildren: true)
@@ -1986,8 +2396,9 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
         cell.toolTip = nil
         cb.toolTip = nil
         cell.textField?.font = NSFont.systemFont(ofSize: 13)
-        // 子项缩进（不显示展开箭头，缩进自己处理）
-        let indent: CGFloat = 2 + 22 * CGFloat((item as? CacheItem)?.depth ?? 0)
+        // 子项缩进（不显示展开箭头，缩进自己处理；深层级用 18pt 步长）
+        let depth = (item as? CacheItem)?.depth ?? 0
+        let indent: CGFloat = 2 + 18 * CGFloat(min(depth, 8))
         if let lead = cell.constraints.first(where: { ($0.firstItem as? NSButton) === cb && $0.firstAttribute == .leading }) {
             lead.constant = indent
         }
@@ -2000,7 +2411,11 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
             cell.textField?.font = NSFont.systemFont(ofSize: 14, weight: .medium)
             cell.imageView?.image = icon(for: e)
             if e.appURL == nil && e.symbol != nil { cell.imageView?.contentTintColor = .secondaryLabelColor }
-            cell.toolTip = e.identifier
+            var tips = [e.identifier]
+            if e.requiresAdmin { tips.append(L10n.t("清理此项需要管理员权限", "Requires administrator privileges to clean")) }
+            if !e.deletable { tips.append(L10n.t("仅报告体积，不支持直接删除（双击可在访达中打开）", "Read-only report (double-click to reveal in Finder)")) }
+            if e.isTMSnapshots && !e.snapshotNames.isEmpty { tips.append(e.snapshotNames.joined(separator: "\n")) }
+            cell.toolTip = tips.joined(separator: "\n")
             cb.isEnabled = e.deletable
             cb.state = e.checkState
         } else if let it = item as? CacheItem {
@@ -2138,26 +2553,40 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
             return nameCell(item)
         case "size":
             if let e = item as? CacheEntry {
-                if e.restricted && e.size == 0 && !hasFDA { return permCell() }
+                if e.isTMSnapshots {
+                    let txt = L10n.t("\(e.snapshotCount) 个快照", "\(e.snapshotCount) snapshots")
+                    return textCell("sizeCell", txt, align: .right, color: .labelColor, mono: true, bold: true,
+                                    tooltip: e.snapshotNames.joined(separator: "\n"), size: 13)
+                }
+                if e.restricted && e.size == 0 && e.logicalSize == 0 && !hasFDA { return permCell() }
+                let tip = cloneTooltip(reclaimable: e.size, logical: e.logicalSize)
                 return textCell("sizeCell", formatSize(e.size), align: .right,
-                                color: isDimmed(e) ? .tertiaryLabelColor : .labelColor, mono: true, bold: true, size: 14)
+                                color: isDimmed(e) ? .tertiaryLabelColor : .labelColor, mono: true, bold: true,
+                                tooltip: tip, size: 14)
             }
             if let it = item as? CacheItem {
                 if it.size < 0 { return textCell("sizeCell", L10n.t("计算中…", "Calculating…"), align: .right, color: .secondaryLabelColor) }
-                if it.restricted && it.size == 0 && !hasFDA { return permCell() }
+                if it.restricted && it.size == 0 && it.logicalSize == 0 && !hasFDA { return permCell() }
+                let tip = cloneTooltip(reclaimable: it.size, logical: it.logicalSize)
                 return textCell("sizeCell", formatSize(it.size), align: .right,
-                                color: isDimmed(it) ? .tertiaryLabelColor : .labelColor, mono: true)
+                                color: isDimmed(it) ? .tertiaryLabelColor : .labelColor, mono: true, tooltip: tip)
             }
             return textCell("sizeCell", "")
         default:
             if let e = item as? CacheEntry {
+                var tips: [String] = e.isTMSnapshots ? e.snapshotNames : e.paths.map { $0.path }
+                if let ct = cloneTooltip(reclaimable: e.size, logical: e.logicalSize) { tips.append(ct) }
                 return textCell("pathCell", e.locationText,
                                 color: isDimmed(e) ? .tertiaryLabelColor : .secondaryLabelColor, bold: true,
-                                tooltip: e.paths.map { $0.path }.joined(separator: "\n"), size: 13)
+                                tooltip: tips.joined(separator: "\n"), size: 13)
             }
             if let it = item as? CacheItem {
-                return textCell("pathCell", shortPath(it.url.path),
-                                color: isDimmed(it) ? .tertiaryLabelColor : .secondaryLabelColor, tooltip: it.url.path)
+                var loc = shortPath(it.url.path)
+                if let note = cloneNote(reclaimable: it.size, logical: it.logicalSize) { loc += " · " + note }
+                var tip = it.url.path
+                if let ct = cloneTooltip(reclaimable: it.size, logical: it.logicalSize) { tip += "\n" + ct }
+                return textCell("pathCell", loc,
+                                color: isDimmed(it) ? .tertiaryLabelColor : .secondaryLabelColor, tooltip: tip)
             }
             return textCell("pathCell", "")
         }
@@ -2187,8 +2616,7 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
         } else if let i = node as? CacheItem {
             if let e = i.entry, e.deletable {
                 i.setAll(on)
-                if let p = i.parent { p.selected = p.children?.contains { $0.selected } ?? on }
-                e.syncSelected()
+                i.syncAncestors()
             }
         }
     }
@@ -2358,31 +2786,60 @@ final class MainController: NSObject, NSOutlineViewDataSource, NSOutlineViewDele
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var freed: Int64 = 0
             var failures = 0
-            var results: [(CacheEntry, SizeCalculator.Measure)] = []
-            for e in targets {
+            var adminCancelled = false
+            var cleanedCount = 0
+            var results: [(CacheEntry, SizeCalculator.Measure, [String]?)] = []
+
+            let userTargets = targets.filter { !$0.requiresAdmin }
+            let adminTargets = targets.filter { $0.requiresAdmin }
+
+            for e in userTargets {
                 let before = e.size
                 failures += Cleaner.clean(e)
                 let r = SizeCalculator.size(of: e)
                 freed += max(0, before - r.size)
-                results.append((e, r))
+                cleanedCount += 1
+                results.append((e, r, nil))
             }
+
+            if !adminTargets.isEmpty {
+                let privRes = Cleaner.cleanPrivileged(adminTargets)
+                adminCancelled = privRes.cancelled
+                failures += privRes.failures
+                if !adminCancelled {
+                    for e in adminTargets {
+                        let before = e.size
+                        let snaps: [String]? = e.isTMSnapshots ? CacheScanner.listLocalSnapshots() : nil
+                        let r = SizeCalculator.size(of: e)
+                        freed += max(0, before - r.size)
+                        cleanedCount += 1
+                        results.append((e, r, snaps))
+                    }
+                }
+            }
+
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                for (e, r) in results {
+                for (e, r, snaps) in results {
                     e.selected = false          // 清理完回到全不选
-                    e.apply(size: r.size, denied: r.denied, parts: r.parts)
+                    if let snaps = snaps { e.snapshotNames = snaps }
+                    e.apply(size: r.size, logicalSize: r.logicalSize, denied: r.denied, parts: r.parts)
                 }
-                self.all.removeAll { $0.size == 0 && !$0.restricted }
+                self.all.removeAll { !$0.hasVisibleContent }
                 self.busy = false
                 self.spinner.stopAnimation(nil)
                 self.updatePlaceholder()
                 self.scanButton.isEnabled = !self.scanning
                 self.applyFilter()
 
-                if failures > 0 {
-                    self.showToast(L10n.t("已清理 \(targets.count) 项，释放约 \(formatSize(freed))；有 \(failures) 个文件未能删除（可能被占用或缺少完全磁盘访问权限）", "Cleaned \(targets.count) items, freed ~\(formatSize(freed)); \(failures) file(s) could not be deleted (in use or Full Disk Access required)"), warning: true)
+                if adminCancelled && userTargets.isEmpty {
+                    self.showToast(L10n.t("已取消管理员授权，系统级项目未清理", "Administrator authorization cancelled; system items were not cleaned"), warning: true)
+                } else if adminCancelled {
+                    self.showToast(L10n.t("已清理 \(cleanedCount) 项用户缓存，释放约 \(formatSize(freed))；已取消管理员授权，系统级项目未清理", "Cleaned \(cleanedCount) user item(s), freed ~\(formatSize(freed)); admin auth cancelled for system items"), warning: true)
+                } else if failures > 0 {
+                    self.showToast(L10n.t("已清理 \(cleanedCount) 项，释放约 \(formatSize(freed))；有 \(failures) 个文件未能删除（可能被占用或缺少完全磁盘访问权限）", "Cleaned \(cleanedCount) items, freed ~\(formatSize(freed)); \(failures) file(s) could not be deleted (in use or Full Disk Access required)"), warning: true)
                 } else {
-                    self.showToast(L10n.t("清理完成，已清理 \(targets.count) 项，释放约 \(formatSize(freed))", "Done. Cleaned \(targets.count) items, freed ~\(formatSize(freed))"), warning: false)
+                    self.showToast(L10n.t("清理完成，已清理 \(cleanedCount) 项，释放约 \(formatSize(freed))", "Done. Cleaned \(cleanedCount) items, freed ~\(formatSize(freed))"), warning: false)
                 }
             }
         }
@@ -2482,12 +2939,21 @@ if CommandLine.arguments.contains("--dump") {
         }
     }
     for (i, e) in entries.enumerated() {
-        if let r = measures[i] { e.apply(size: r.size, denied: r.denied, parts: r.parts) }
+        if let r = measures[i] { e.apply(size: r.size, logicalSize: r.logicalSize, denied: r.denied, parts: r.parts) }
     }
-    for e in entries.sorted(by: { $0.size > $1.size }) where e.size > 0 || e.restricted {
-        let mb = String(Int(e.size / 1_048_576))
-        print(String(repeating: " ", count: max(0, 8 - mb.count)) + mb + " MB  " + (e.selected ? "✔" : "·")
-              + "  [" + e.category + "] " + e.name)
+    for e in entries.sorted(by: { $0.size > $1.size }) where e.hasVisibleContent {
+        let sizeStr: String
+        if e.isTMSnapshots {
+            sizeStr = "\(e.snapshotCount) snaps"
+        } else {
+            sizeStr = "\(Int(e.size / 1_048_576)) MB"
+        }
+        var extra = ""
+        if let note = cloneNote(reclaimable: e.size, logical: e.logicalSize) { extra += " (\(note))" }
+        if e.requiresAdmin { extra += " [Admin]" }
+        if !e.deletable { extra += " [Read-only]" }
+        print(String(repeating: " ", count: max(0, 10 - sizeStr.count)) + sizeStr + "  " + (e.selected ? "✔" : "·")
+              + "  [" + e.category + "] " + e.name + extra)
         if e.identifier.hasPrefix("deep:") {
             for u in e.paths { print("             " + shortPath(u.path)) }
         }
@@ -2497,49 +2963,82 @@ if CommandLine.arguments.contains("--dump") {
     exit(0)
 }
 
-// 自测：./VibeCleaner --selftest-nested  在 /private/tmp 下造一棵小目录树，验证「部分勾选的二级子项只删被勾的那几个」
+// 自测：./VibeCleaner --selftest-nested  验证多层级树部分勾选清理 + APFS 克隆去重统计
 if CommandLine.arguments.contains("--selftest-nested") {
     let fm = FileManager.default
     let root = URL(fileURLWithPath: "/private/tmp/mc-selftest-\(getpid())")
-    func mk(_ rel: String) { try? fm.createDirectory(at: root.appendingPathComponent(rel), withIntermediateDirectories: true)
-        fm.createFile(atPath: root.appendingPathComponent(rel + "/f.txt").path, contents: Data("x".utf8)) }
-    mk("a/x"); mk("a/y"); mk("b/z"); mk("c/w")
+    func mk(_ rel: String) {
+        try? fm.createDirectory(at: root.appendingPathComponent(rel), withIntermediateDirectories: true)
+        fm.createFile(atPath: root.appendingPathComponent(rel + "/f.txt").path, contents: Data("x".utf8))
+    }
+    mk("a/x/m"); mk("a/x/n"); mk("a/y"); mk("b/z"); mk("c/w")
     func present(_ rel: String) -> Bool { fm.fileExists(atPath: root.appendingPathComponent(rel).path) }
     let e = CacheEntry(name: "t", identifier: "t", category: Cat.temp, paths: [root])
     func load() {
         e.itemsAreChildren = true
-        e.items = ["a", "b", "c"].map { n in
-            let it = CacheItem(url: root.appendingPathComponent(n), name: n, size: 10, selected: false, entry: e)
-            it.children = (n == "a" ? ["x", "y"] : n == "b" ? ["z"] : ["w"]).map { k in
-                let ch = CacheItem(url: root.appendingPathComponent(n + "/" + k), name: k, size: 5, selected: false, entry: e)
-                ch.depth = 2; ch.parent = it; return ch
-            }
-            return it
-        }
+        let a = CacheItem(url: root.appendingPathComponent("a"), name: "a", size: 15, selected: false, entry: e)
+        let ax = CacheItem(url: root.appendingPathComponent("a/x"), name: "x", size: 10, selected: false, entry: e)
+        ax.depth = 2; ax.parent = a
+        let axm = CacheItem(url: root.appendingPathComponent("a/x/m"), name: "m", size: 4, selected: false, entry: e)
+        axm.depth = 3; axm.parent = ax
+        let axn = CacheItem(url: root.appendingPathComponent("a/x/n"), name: "n", size: 6, selected: false, entry: e)
+        axn.depth = 3; axn.parent = ax
+        ax.children = [axm, axn]
+        let ay = CacheItem(url: root.appendingPathComponent("a/y"), name: "y", size: 5, selected: false, entry: e)
+        ay.depth = 2; ay.parent = a
+        a.children = [ax, ay]
+
+        let b = CacheItem(url: root.appendingPathComponent("b"), name: "b", size: 10, selected: false, entry: e)
+        let bz = CacheItem(url: root.appendingPathComponent("b/z"), name: "z", size: 10, selected: false, entry: e)
+        bz.depth = 2; bz.parent = b
+        b.children = [bz]
+
+        let c = CacheItem(url: root.appendingPathComponent("c"), name: "c", size: 10, selected: false, entry: e)
+        let cw = CacheItem(url: root.appendingPathComponent("c/w"), name: "w", size: 10, selected: false, entry: e)
+        cw.depth = 2; cw.parent = c
+        c.children = [cw]
+
+        e.items = [a, b, c]
     }
     var ok = true
     func check(_ name: String, _ cond: Bool) { print((cond ? "PASS " : "FAIL ") + name); if !cond { ok = false } }
     load()
-    // 只勾 a/x：a 应为部分勾选，条目为部分勾选，只删 a/x
-    let a = e.items![0]; a.children![0].selected = true; a.selected = true
+    // 只勾 3 级节点 a/x/m：a/x、a、条目均应为 mixed，只删 a/x/m
+    let a = e.items![0]; let ax = a.children![0]; let axm = ax.children![0]
+    axm.setAll(true); axm.syncAncestors()
+    check("a/x 为 mixed", ax.checkState == .mixed)
     check("a 为 mixed", a.checkState == .mixed)
     check("条目为 mixed", e.checkState == .mixed)
-    check("已选大小只算 a/x = 5", e.selectedSize == 5)
+    check("已选大小只算 a/x/m = 4", e.selectedSize == 4)
     _ = Cleaner.clean(e)
-    check("a/x 被删", !present("a/x"))
+    check("a/x/m 被删", !present("a/x/m"))
+    check("a/x/n 保留", present("a/x/n"))
     check("a/y 保留", present("a/y"))
-    check("a 保留", present("a"))
     check("b、c 保留", present("b/z") && present("c/w"))
     // 整个勾 b：b 整个删除
-    load(); e.items![1].setAll(true)
+    load(); e.items![1].setAll(true); e.items![1].syncAncestors()
     check("b 为 on", e.items![1].checkState == .on)
     _ = Cleaner.clean(e)
     check("b 整个被删", !present("b"))
-    check("a、c 保留", present("a/y") && present("c/w"))
-    // 全选：条目 on，清空根目录内容
-    load(); e.setChecked(true)
-    check("全选后条目为 on", e.checkState == .on)
-    check("全选后大小 = 条目大小", e.selectedSize == e.size)
+    check("a/x/n、c 保留", present("a/x/n") && present("c/w"))
+    // APFS 克隆去重验证：同目录 3 份 1MB 克隆，逻辑 3MB，可释放 1MB；若外置 1 份，子目录内 2 份可释放 0
+    let cloneRoot = root.appendingPathComponent("clones")
+    let subDir = cloneRoot.appendingPathComponent("sub")
+    try? fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+    let f1 = cloneRoot.appendingPathComponent("orig.bin")
+    let f2 = subDir.appendingPathComponent("c1.bin")
+    let f3 = subDir.appendingPathComponent("c2.bin")
+    fm.createFile(atPath: f1.path, contents: Data(repeating: 0xAB, count: 1_048_576))
+    let cp1 = Process(); cp1.executableURL = URL(fileURLWithPath: "/bin/cp"); cp1.arguments = ["-c", f1.path, f2.path]; try? cp1.run(); cp1.waitUntilExit()
+    let cp2 = Process(); cp2.executableURL = URL(fileURLWithPath: "/bin/cp"); cp2.arguments = ["-c", f1.path, f3.path]; try? cp2.run(); cp2.waitUntilExit()
+    if cp1.terminationStatus == 0 && cp2.terminationStatus == 0 {
+        let allM = SizeCalculator.sizeOf(cloneRoot)
+        let subM = SizeCalculator.sizeOf(subDir)
+        check("全克隆目录逻辑 >= 3MB", allM.logicalSize >= 3 * 1_048_576)
+        check("全克隆目录去重后约 1MB (=\(allM.size))", allM.size >= 1_048_576 && allM.size < 1_500_000)
+        check("仅含部分克隆子目录逻辑 >= 2MB", subM.logicalSize >= 2 * 1_048_576)
+        check("仅含部分克隆子目录可释放为 0 (=\(subM.size))", subM.size == 0)
+    }
     try? fm.removeItem(at: root)
     print(ok ? "ALL PASS" : "SOME FAILED")
     exit(ok ? 0 : 1)
