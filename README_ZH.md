@@ -1,4 +1,4 @@
-# VibeCleaner
+# <img src="Resources/readme_icon.png" width="36" align="absmiddle" alt="VibeCleaner"> VibeCleaner
 
 [English](README.md) | 中文
 
