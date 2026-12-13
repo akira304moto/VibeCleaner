@@ -30,6 +30,7 @@ A transparent, controllable, lightweight system and app cache cleaner for macOS,
 | **App Group Caches** | `~/Library/Group Containers/*/Library/Caches` | Listed per app (browser groups are merged under Browsers) |
 | **App Built-in Caches (Electron / Desktop)** | Subfolders under `~/Library/Application Support/<App>/`: `Cache`, `Code Cache`, `GPUCache`, `DawnCache`, `GrShaderCache`, `ShaderCache`, `DawnWebGPUCache`, `DawnGraphiteCache`, `GraphiteDawnCache`, `CachedData`, `CachedExtensions`, `CachedExtensionVSIXs`, `CachedProfilesData`, `v8-compile-cache`, `Crashpad`, `logs`, `Service Worker/CacheStorage`, `Service Worker/ScriptCache` | Auto-discovered and listed per app across `Application Support` (skipping browser folders) |
 | **Adobe Media Cache** | `~/Library/Application Support/Adobe/Common/{Media Cache Files,Media Cache,Peak Files}` | Dedicated entry |
+| **GoogleUpdater Update Cache** | `~/Library/Application Support/Google/GoogleUpdater/crx_cache` | Dedicated entry |
 | **QuickLook Thumbnail Cache** | `${DARWIN_USER_CACHE_DIR}com.apple.QuickLook.thumbnailcache` | Excluded from `DARWIN_USER_CACHE_DIR` to avoid double-counting; runs `qlmanage -r cache` after cleaning |
 
 ### 2. Sandboxed App Caches
@@ -95,9 +96,9 @@ Scanned read-only without prompting; triggers a single native macOS administrato
 
 In addition to fixed paths, VibeCleaner traverses `~/Library/Application Support/`, `~/Library/Containers/*/Data/`, and `~/Library/Group Containers/` (max depth 10, never following symlinks):
 
-- **Explicit cache names**: `CEFCache`, `v8-compile-cache`, `CachedData`, `CachedExtensions`, `CachedExtensionVSIXs`, `CachedProfilesData`, `Crashpad`, `BaimiaoImageCache`, `mapcache`, `_img_cache`.
+- **Explicit cache names**: `CEFCache`, `v8-compile-cache`, `CachedData`, `CachedExtensions`, `CachedExtensionVSIXs`, `CachedProfilesData`, `Crashpad`, `BaimiaoImageCache`, `mapcache`, `_img_cache`, `crx_cache`, `UpdateCache`, `update_cache`, `UpdaterCache`, `PendingUpdates`.
 - **Chromium-sibling caches**: `Cache`, `Code Cache`, `GPUCache`, `DawnCache`, `GrShaderCache`, `ShaderCache`, `GraphiteDawnCache`, `DawnWebGPUCache`, `DawnGraphiteCache` (only when paired with sibling Chromium markers like `Local Storage`, `Cookies`, `Preferences`, `IndexedDB`), plus `CacheStorage` / `ScriptCache` under `Service Worker` / `WebStorage`.
-- **Path suffixes & nested structures**: `.../postbox/media/cache`, `.../qing/filecache`, `.../cef/cache`, Safari Web App nested containers (`.../Containers/<subcontainer>/Library/Caches`), and WeChat (`.../xwechat_files/<account>/cache`).
+- **Path suffixes & nested structures**: `.../postbox/media/cache`, `.../qing/filecache`, `.../cef/cache`, `.../updates/downloadsessions`, `.../updates/cache`, `.../updater/pending`, Safari Web App nested containers (`.../Containers/<subcontainer>/Library/Caches`), and WeChat (`.../xwechat_files/<account>/cache`).
 - **Protected pruned folders (never entered)**: `db_storage`, `msg`, `business`, `WebsiteData`, `HTTPStorages`, `WebExtensions`, `AppExtensions`, `IndexedDB`, `Local Storage`, `Session Storage`, `Bottles`, `drive_c`, `node_modules`, `.git`, `Photos Library.photoslibrary`.
 
 ## Requirements & Permissions

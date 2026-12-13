@@ -461,14 +461,16 @@ final class CacheScanner {
 
     /// 名字本身就足以说明是缓存的目录
     private static let deepDistinct: Set<String> = ["CEFCache", "v8-compile-cache", "CachedData", "CachedExtensions",
-        "CachedExtensionVSIXs", "CachedProfilesData", "Crashpad", "BaimiaoImageCache", "mapcache", "_img_cache"]
+        "CachedExtensionVSIXs", "CachedProfilesData", "Crashpad", "BaimiaoImageCache", "mapcache", "_img_cache",
+        "crx_cache", "UpdateCache", "update_cache", "UpdaterCache", "PendingUpdates"]
     /// Chromium 系缓存目录：名字太通用，必须与 Chromium 用户数据目录里的标志性文件 / 目录同级才算
     private static let deepChromium: Set<String> = ["Cache", "Code Cache", "GPUCache", "DawnCache", "GrShaderCache",
         "ShaderCache", "GraphiteDawnCache", "DawnWebGPUCache", "DawnGraphiteCache"]
     private static let chromiumMarkers: Set<String> = ["Local Storage", "Session Storage", "Cookies", "Preferences",
         "Local State", "Service Worker", "IndexedDB", "Network", "blob_storage", "Trust Tokens", "DIPS"]
     /// 按路径结尾匹配（均为小写）
-    private static let deepSuffixes = ["/postbox/media/cache", "/qing/filecache", "/cef/cache"]
+    private static let deepSuffixes = ["/postbox/media/cache", "/qing/filecache", "/cef/cache",
+        "/updates/downloadsessions", "/updates/cache", "/updater/pending"]
     /// 不进入的目录：聊天记录、登录状态、数据库、虚拟机、依赖等
     private static let deepPrune: Set<String> = ["db_storage", "msg", "business", "WebsiteData", "HTTPStorages",
         "WebExtensions", "AppExtensions", "IndexedDB", "Local Storage", "Session Storage", "Bottles", "drive_c",
@@ -827,6 +829,13 @@ final class CacheScanner {
                                   identifier: "com.adobe.mediacache", category: Cat.appCaches,
                                   paths: adobe, symbol: "film",
                                   revealURL: URL(fileURLWithPath: appSupport + "/Adobe/Common")))
+        }
+        // GoogleUpdater 更新缓存（Google/ 被 browserDirs 与 skipSupport 跳过，这里单独列出）
+        let googleUpdaterCache = URL(fileURLWithPath: appSupport + "/Google/GoogleUpdater/crx_cache")
+        if exists(googleUpdaterCache) {
+            out.append(CacheEntry(name: L10n.t("GoogleUpdater 更新缓存", "GoogleUpdater Update Cache"),
+                                  identifier: "com.google.GoogleUpdater.crx_cache", category: Cat.appCaches,
+                                  paths: [googleUpdaterCache], symbol: "arrow.triangle.2.circlepath"))
         }
 
         // 8. 临时文件（不设时间限制）+ QuickLook 缩略图缓存

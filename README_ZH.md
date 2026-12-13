@@ -29,6 +29,7 @@
 | **App Group 缓存** | `~/Library/Group Containers/*/Library/Caches` | 按应用拆分独立列出（浏览器类归入「浏览器」分类） |
 | **Electron / 桌面应用内置缓存** | `~/Library/Application Support/<App>/` 下的子目录：`Cache`、`Code Cache`、`GPUCache`、`DawnCache`、`GrShaderCache`、`ShaderCache`、`DawnWebGPUCache`、`DawnGraphiteCache`、`GraphiteDawnCache`、`CachedData`、`CachedExtensions`、`CachedExtensionVSIXs`、`CachedProfilesData`、`v8-compile-cache`、`Crashpad`、`logs`、`Service Worker/CacheStorage`、`Service Worker/ScriptCache` | 自动遍历 `Application Support` 发现并按应用拆分列出（跳过浏览器目录） |
 | **Adobe 媒体缓存** | `~/Library/Application Support/Adobe/Common/{Media Cache Files,Media Cache,Peak Files}` | 独立列项 |
+| **GoogleUpdater 更新缓存** | `~/Library/Application Support/Google/GoogleUpdater/crx_cache` | 独立列项 |
 | **QuickLook 缩略图缓存** | `${DARWIN_USER_CACHE_DIR}com.apple.QuickLook.thumbnailcache` | 已从「运行时缓存」中剔除防重复统计，清理后自动执行 `qlmanage -r cache` |
 
 ### 2. 沙盒应用缓存
@@ -94,9 +95,9 @@
 
 除上述固定路径外，还会深入遍历 `~/Library/Application Support/`、`~/Library/Containers/*/Data/` 与 `~/Library/Group Containers/`（最大深度 ≤ 10，不跟随符号链接），自动发现深层隐藏缓存：
 
-- **直接命中的明确缓存目录名**：`CEFCache`、`v8-compile-cache`、`CachedData`、`CachedExtensions`、`CachedExtensionVSIXs`、`CachedProfilesData`、`Crashpad`、`BaimiaoImageCache`、`mapcache`、`_img_cache`。
+- **直接命中的明确缓存目录名**：`CEFCache`、`v8-compile-cache`、`CachedData`、`CachedExtensions`、`CachedExtensionVSIXs`、`CachedProfilesData`、`Crashpad`、`BaimiaoImageCache`、`mapcache`、`_img_cache`、`crx_cache`、`UpdateCache`、`update_cache`、`UpdaterCache`、`PendingUpdates`。
 - **需同级存在 Chromium 特征目录时才命中的缓存**：`Cache`、`Code Cache`、`GPUCache`、`DawnCache`、`GrShaderCache`、`ShaderCache`、`GraphiteDawnCache`、`DawnWebGPUCache`、`DawnGraphiteCache`（同级须含 `Local Storage`、`Cookies`、`Preferences`、`IndexedDB` 等标志项之一）；以及 `Service Worker` / `WebStorage` 下的 `CacheStorage` 与 `ScriptCache`。
-- **按路径后缀命中**：`.../postbox/media/cache`、`.../qing/filecache`、`.../cef/cache`。
+- **按路径后缀命中**：`.../postbox/media/cache`、`.../qing/filecache`、`.../cef/cache`、`.../updates/downloadsessions`、`.../updates/cache`、`.../updater/pending`。
 - **特定嵌套结构**：Safari 网页 App 嵌套容器 `.../Containers/<子容器>/Library/Caches`、微信 `.../xwechat_files/<账号>/cache`。
 - **已确认应用名单**（其余新发现应用仅列出、默认不勾选）：微信、QQ、腾讯文档/小程序、百度网盘、WPS、网易云音乐、白描、Safari WebApp、Telegram、IT之家、彩云天气、阿里云盘、VS Code、Clidex、Codex、Apple Podcasts、`@deepseek-ai`。
 - **严格剪枝保护目录（绝不进入）**：`db_storage`、`msg`、`business`、`WebsiteData`、`HTTPStorages`、`WebExtensions`、`AppExtensions`、`IndexedDB`、`Local Storage`、`Session Storage`、`Bottles`、`drive_c`、`node_modules`、`.git`、`Photos Library.photoslibrary`。
